@@ -2,11 +2,6 @@
 
 All notable changes to SUS Fetcher. Format based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [2.2.2] - 2026-12-07
-
-### Fixed
-- Readable installer names: the macOS version number some Apple titles contain no longer ends up in `{name}` — “macOS 27 Golden Gate” 27.2.1 now gives `InstallermacOSGoldenGate-27.2.1.pkg` instead of `InstallermacOS27GoldenGate-27.2.1.pkg`. `{title}` still keeps the full title.
-
 ## [2.2.1] - 2026-11-19
 
 ### Added
