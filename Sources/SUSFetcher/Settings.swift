@@ -193,7 +193,11 @@ enum InstallerFileName {
         let cleanTitle = (title ?? "macOS")
             .replacingOccurrences(of: "Install ", with: "")
             .trimmingCharacters(in: .whitespaces)
-        let compactName = cleanTitle.replacingOccurrences(of: " ", with: "")
+        // {name} : sans le numéro de version que certains titres Apple contiennent
+        // (« macOS 27 Golden Gate », « macOS Tahoe 26 ») : la version a déjà son propre jeton.
+        let compactName = cleanTitle.split(separator: " ")
+            .filter { word in !word.allSatisfy { $0.isNumber || $0 == "." } }
+            .joined()
 
         var s = template
             .replacingOccurrences(of: "{name}", with: compactName)
