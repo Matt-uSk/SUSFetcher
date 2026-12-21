@@ -25,7 +25,8 @@ final class BulkPlan {
         let kind: Kind?          // nil : rien trouvé pour cet élément
         let existing: URL?       // déjà présent dans le dossier de destination
         var note: String?
-        /// Éléments de la collection (Favorite.id) qui pointent vers ce fichier.
+        /// Éléments de la collection qui pointent vers ce fichier : Favorite.id, suivi de « |fichier »
+        /// pour un produit composé de plusieurs paquets.
         var itemIDs: [String] = []
 
         var checksum: DownloadItem.Checksum? {
@@ -131,6 +132,9 @@ final class BulkPlan {
                               existing: downloads.existingInstaller(latest), note: nil))
                 } else {
                     for pkg in latest.packages {
+                        // Une clé par fichier : sinon les paquets d'une même version passeraient pour des
+                        // versions successives, et la synchro mettrait les premiers à la Corbeille.
+                        currentItemID = item.id + "|" + pkg.fileName
                         add(Entry(label: title, icon: item.icon, version: latest.versionString,
                                   fileName: pkg.fileName, size: pkg.size, url: pkg.url,
                                   kind: .package(pkg, latest),
