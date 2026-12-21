@@ -58,13 +58,13 @@ App macOS native (Swift/SwiftUI, Universal — Apple Silicon et Intel, macOS 14+
 
 | Préréglage | Exemple |
 |---|---|
-| Nom Apple d'origine | `InstallAssistant.pkg` |
+| Nom Apple d'origine | `macOS Tahoe 26.7.1 (25H123)/InstallAssistant.pkg` |
 | InstallAssistant + version + build | `InstallAssistant-26.7.1-25H123.pkg` |
 | Lisible (défaut) | `InstallermacOSTahoe-26.7.1.pkg` |
 | Lisible + build | `InstallermacOSTahoe-26.7.1-25H123.pkg` |
 
 Jetons du modèle personnalisé : `{name}` (titre sans espaces), `{title}`, `{version}`, `{build}`, `{id}`.
-Un jeton vide est supprimé avec son séparateur.
+Un jeton vide est supprimé avec son séparateur. Si le nom ne contient ni version, ni build, ni ID, chaque version va dans son propre sous-dossier : les installers ne se remplacent jamais.
 
 ## Installation
 

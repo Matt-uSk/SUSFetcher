@@ -91,6 +91,16 @@ struct IPSWFirmware: Identifiable, Hashable, Codable, Sendable {
     var sortDate: Date { releaseDate ?? .distantPast }
     var signedRank: Int { signed ? 1 : 0 }
 
+    /// Dernière version : numéro le plus élevé parmi les versions signées (sinon parmi toutes).
+    /// Pas la date : Apple publie aussi des mises à jour d'anciennes versions après une plus récente.
+    static func latest(in list: [IPSWFirmware]) -> IPSWFirmware? {
+        let signed = list.filter(\.signed)
+        return (signed.isEmpty ? list : signed).max { a, b in
+            let order = a.version.compare(b.version, options: .numeric)
+            return order == .orderedSame ? a.sortDate < b.sortDate : order == .orderedAscending
+        }
+    }
+
     /// Empreinte à vérifier après téléchargement : SHA-256 (ipsw.me) sinon SHA-1 (Apple).
     var checksum: DownloadItem.Checksum? {
         if let sha256, !sha256.isEmpty { return .init(algorithm: .sha256, value: sha256) }
@@ -407,14 +417,17 @@ final class IPSWModel {
     }
 
     /// Recharge les firmwares d'un appareil depuis la source (utilisé par la synchro auto).
-    func refreshFirmwares(_ identifier: String) async {
+    /// `true` si la source a vraiment répondu (pas une copie hors ligne).
+    func refreshFirmwares(_ identifier: String) async -> Bool {
         do {
             let result = try await service.firmwares(for: identifier)
             firmwares[identifier] = result.firmwares
             firmwareSources[identifier] = result.source
             firmwareErrors[identifier] = nil
+            if case .cache = result.source { return false }
+            return true
         } catch {
-            // On garde la liste déjà connue.
+            return false   // on garde la liste déjà connue
         }
     }
 

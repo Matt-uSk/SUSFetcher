@@ -37,9 +37,12 @@ final class CatalogModel {
     }
 
     /// Recharge le catalogue et attend la fin (métadonnées comprises). Utilisé par la synchro auto.
-    func refresh() async {
+    /// `false` si Apple n'a pas répondu : la liste affichée n'est alors pas à jour.
+    func refresh() async -> Bool {
+        let start = Date()
         reload()
         await loadTask?.value
+        return errorMessage == nil && (lastRefresh ?? .distantPast) >= start
     }
 
     func clearCacheAndReload() {

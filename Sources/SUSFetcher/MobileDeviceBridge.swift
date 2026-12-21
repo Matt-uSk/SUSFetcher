@@ -44,11 +44,10 @@ final class MobileDeviceBridge: @unchecked Sendable {
 
     /// À appeler sur le thread principal : les notifications arrivent sur sa boucle d'exécution.
     func start() {
-        lock.lock(); defer { lock.unlock() }
         guard !started else { return }
         started = true
         guard let handle = dlopen("/System/Library/PrivateFrameworks/MobileDevice.framework/MobileDevice", RTLD_LAZY) else {
-            status = "MobileDevice.framework introuvable"
+            setStatus("MobileDevice.framework introuvable")
             return
         }
         func sym<T>(_ name: String, _: T.Type) -> T? {
@@ -57,7 +56,7 @@ final class MobileDeviceBridge: @unchecked Sendable {
         guard let register = sym("AMRestorableDeviceRegisterForNotifications", RegisterFn.self),
               let ecid = sym("AMRestorableDeviceGetECID", U64Fn.self),
               let state = sym("AMRestorableDeviceGetState", I32Fn.self) else {
-            status = "fonctions AMRestorableDevice absentes"
+            setStatus("fonctions AMRestorableDevice absentes")
             return
         }
         getECID = ecid
@@ -72,8 +71,14 @@ final class MobileDeviceBridge: @unchecked Sendable {
             MobileDeviceBridge.shared.handle(device, event: event)
         }
         var error: Unmanaged<CFError>?
+        // Sans verrou : MobileDevice peut appeler `handle` pendant l'inscription (appareil déjà branché).
         let result = withUnsafeMutablePointer(to: &error) { register(callback, nil, UnsafeMutableRawPointer($0)) }
-        status = "actif (code \(result))"
+        setStatus("actif (code \(result))")
+    }
+
+    private func setStatus(_ text: String) {
+        lock.lock(); defer { lock.unlock() }
+        status = text
     }
 
     /// event 0 = branché, 1 = débranché (2+ : changement d'état, traité comme un branchement).

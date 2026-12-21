@@ -27,19 +27,32 @@ final class BulkPlan {
         var note: String?
         /// Éléments de la collection (Favorite.id) qui pointent vers ce fichier.
         var itemIDs: [String] = []
+
+        var checksum: DownloadItem.Checksum? {
+            switch kind {
+            case .installer(let product)?: product.installAssistant?.checksum
+            case .package(let pkg, _)?: pkg.checksum
+            case .ipsw(let firmware, _)?: firmware.checksum
+            case nil: nil
+            }
+        }
     }
 
     let collectionName: String
     private(set) var entries: [Entry] = []
     private(set) var isLoading = true
     var includeExisting = false
+    /// Fichiers à ne plus retélécharger (synchro automatique, après plusieurs contrôles ratés).
+    var blocked: Set<URL> = []
 
     init(collectionName: String) { self.collectionName = collectionName }
 
     // MARK: Résumé
 
     var toDownload: [Entry] {
-        entries.filter { $0.kind != nil && (includeExisting || $0.existing == nil) }
+        entries.filter { e in
+            e.kind != nil && (includeExisting || e.existing == nil) && !(e.url.map(blocked.contains) ?? false)
+        }
     }
     var totalBytes: Int64 { toDownload.reduce(0) { $0 + $1.size } }
     var existingCount: Int { entries.filter { $0.kind != nil && $0.existing != nil }.count }
@@ -128,8 +141,7 @@ final class BulkPlan {
             case .device(let identifier, let name):
                 let device = IPSWDevice(name: name, identifier: identifier)
                 let firmwares = await IPSWModel.shared.ensureFirmwares(identifier)
-                let byDate = firmwares.sorted { $0.sortDate > $1.sortDate }
-                guard let latest = byDate.first(where: \.signed) ?? byDate.first else {
+                guard let latest = IPSWFirmware.latest(in: firmwares) else {
                     add(Entry(label: name, icon: item.icon, version: "", fileName: "", size: 0, url: nil,
                               kind: nil, existing: nil,
                               note: tr("Aucun firmware trouvé", "No firmware found")))

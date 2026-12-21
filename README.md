@@ -58,13 +58,13 @@ Native macOS app (Swift/SwiftUI, Universal — Apple Silicon & Intel, macOS 14+,
 
 | Preset | Example |
 |---|---|
-| Original Apple name | `InstallAssistant.pkg` |
+| Original Apple name | `macOS Tahoe 26.7.1 (25H123)/InstallAssistant.pkg` |
 | InstallAssistant + version + build | `InstallAssistant-26.7.1-25H123.pkg` |
 | Readable (default) | `InstallermacOSTahoe-26.7.1.pkg` |
 | Readable + build | `InstallermacOSTahoe-26.7.1-25H123.pkg` |
 
 Custom template tokens: `{name}` (title without spaces), `{title}`, `{version}`, `{build}`, `{id}`.
-An empty token is removed together with its separator.
+An empty token is removed together with its separator. When the name contains no version, build or ID, each version goes in its own subfolder so installers never replace each other.
 
 ## Installation
 

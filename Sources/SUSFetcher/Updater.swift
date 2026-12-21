@@ -331,7 +331,13 @@ final class Updater {
                 throw UpdateError.message(tr("L'archive ne contient pas SUS Fetcher.", "The archive does not contain SUS Fetcher."))
             }
 
-            try launchReplacementScript(newApp: newApp, workDir: work, privileged: privileged)
+            if privileged {
+                // Empreinte de l'archive contrôlée ci-dessus : root la revérifie sur sa propre copie.
+                let sha = SHA256.hash(data: try Data(contentsOf: zip)).map { String(format: "%02x", $0) }.joined()
+                try launchPrivilegedReplacement(zip: zip, sha256: sha, workDir: work)
+            } else {
+                try launchReplacementScript(newApp: newApp, workDir: work)
+            }
             NSApp.terminate(nil)
         } catch {
             status = .failed(error.localizedDescription)
@@ -411,18 +417,17 @@ final class Updater {
         return text.isEmpty ? "" : "« " + text + " »"
     }
 
-    /// Script détaché : attend la fin de l'app, remplace le bundle, relance.
-    /// `privileged` : lancé en root via une demande de mot de passe administrateur ; l'app est
-    /// ensuite relancée sous le compte de l'utilisateur (pas en root).
-    private func launchReplacementScript(newApp: URL, workDir: URL, privileged: Bool = false) throws {
+    /// Script détaché : attend la fin de l'app, remplace le bundle, relance (droits de l'utilisateur).
+    private func launchReplacementScript(newApp: URL, workDir: URL) throws {
         let script = """
         #!/bin/sh
-        PID="$1"; NEW="$2"; DEST="$3"; WORK="$4"; USER_ID="$5"
+        PID="$1"; NEW="$2"; DEST="$3"; WORK="$4"
         i=0
         while kill -0 "$PID" 2>/dev/null; do
           i=$((i+1)); [ "$i" -gt 600 ] && exit 1   # abandon après ~2 min (quitter annulé)
           sleep 0.2
         done
+        rm -rf "$DEST.old-update"
         if mv "$DEST" "$DEST.old-update"; then
           if mv "$NEW" "$DEST"; then
             rm -rf "$DEST.old-update"
@@ -432,33 +437,75 @@ final class Updater {
         fi
         xattr -dr com.apple.quarantine "$DEST" 2>/dev/null
         rm -rf "$WORK"
-        if [ "$(id -u)" = "0" ] && [ -n "$USER_ID" ] && [ "$USER_ID" != "0" ]; then
-          launchctl asuser "$USER_ID" sudo -u "#$USER_ID" /usr/bin/open "$DEST"
-        else
-          /usr/bin/open "$DEST"
-        fi
+        /usr/bin/open "$DEST"
         """
         let scriptURL = workDir.appending(path: "update.sh")
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
 
-        let args = [scriptURL.path, String(ProcessInfo.processInfo.processIdentifier),
-                    newApp.path, appURL.path, workDir.path, String(getuid())]
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [scriptURL.path, String(ProcessInfo.processInfo.processIdentifier),
+                             newApp.path, appURL.path, workDir.path]
+        try process.run()
+    }
 
-        guard privileged else {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = args
-            try process.run()
-            return
-        }
+    /// Remplacement en root (mot de passe administrateur), pour un compte qui ne peut pas modifier l'app.
+    ///
+    /// Root n'exécute et n'installe rien que l'utilisateur puisse modifier entre-temps : le script est passé
+    /// directement (pas de fichier), l'archive est copiée dans un dossier réservé à root puis son empreinte
+    /// revérifiée, et l'app est extraite de cette copie. L'app installée n'appartient pas au compte standard.
+    static let privilegedScript = """
+    PID="$1"; ZIP="$2"; SHA="$3"; DEST="$4"; WORK="$5"; USER_ID="$6"
+    umask 022
+    STAGE=$(/usr/bin/mktemp -d /private/var/tmp/susfetcher.XXXXXX) || exit 1
+    fail() { /bin/rm -rf "$STAGE"; echo "$1" >&2; exit 1; }
+    /bin/cp "$ZIP" "$STAGE/update.zip" || fail "copy failed"
+    ACTUAL=$(/usr/bin/shasum -a 256 "$STAGE/update.zip" | /usr/bin/cut -d " " -f 1)
+    [ "$ACTUAL" = "$SHA" ] || fail "SHA-256 mismatch"
+    /usr/bin/ditto -x -k "$STAGE/update.zip" "$STAGE/extracted" || fail "extraction failed"
+    NEW="$STAGE/extracted/SUS Fetcher.app"
+    [ -d "$NEW" ] || fail "app not found in archive"
+    OWNER=$(/usr/bin/stat -f %u "$DEST")
+    if [ -z "$OWNER" ] || [ "$OWNER" = "$USER_ID" ]; then OWNER=0; fi
+    /usr/sbin/chown -R "$OWNER:80" "$NEW" || fail "chown failed"
+    /bin/chmod -R go-w "$NEW"
+    (
+      i=0
+      while kill -0 "$PID" 2>/dev/null; do
+        i=$((i+1))
+        if [ "$i" -gt 600 ]; then /bin/rm -rf "$STAGE"; exit 1; fi
+        /bin/sleep 0.2
+      done
+      /bin/rm -rf "$DEST.old-update"
+      if /bin/mv "$DEST" "$DEST.old-update"; then
+        if /bin/mv "$NEW" "$DEST"; then
+          /bin/rm -rf "$DEST.old-update"
+        else
+          /bin/mv "$DEST.old-update" "$DEST"
+        fi
+      fi
+      /usr/bin/xattr -dr com.apple.quarantine "$DEST"
+      /bin/rm -rf "$STAGE" "$WORK"
+      /bin/launchctl asuser "$USER_ID" /usr/bin/sudo -u "#$USER_ID" /usr/bin/open "$DEST"
+    ) >/dev/null 2>&1 &
+    """
 
-        // Demande d'autorisation macOS standard, script lancé en arrière-plan en root.
+    /// Source AppleScript du remplacement (sans la demande de droits, ajoutée au lancement).
+    static func replacementAppleScript(pid: Int32, zip: URL, sha256: String, dest: URL, workDir: URL, userID: uid_t) -> String {
         func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let command = "/bin/sh " + args.map(shellQuote).joined(separator: " ") + " >/dev/null 2>&1 &"
-        let appleScriptCommand = command
+        let args = [privilegedScript, "susfetcher-update", String(pid), zip.path, sha256,
+                    dest.path, workDir.path, String(userID)]
+        let command = "/bin/sh -c " + args.map(shellQuote).joined(separator: " ")
+        let literal = command
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-        let source = "do shell script \"\(appleScriptCommand)\" with administrator privileges"
+        return "do shell script \"\(literal)\""
+    }
+
+    private func launchPrivilegedReplacement(zip: URL, sha256: String, workDir: URL) throws {
+        let source = Self.replacementAppleScript(pid: ProcessInfo.processInfo.processIdentifier, zip: zip,
+                                                 sha256: sha256, dest: appURL, workDir: workDir, userID: getuid())
+            + " with administrator privileges"
         var errorInfo: NSDictionary?
         _ = NSAppleScript(source: source)?.executeAndReturnError(&errorInfo)
         if let errorInfo {

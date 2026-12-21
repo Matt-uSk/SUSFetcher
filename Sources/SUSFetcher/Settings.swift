@@ -187,6 +187,21 @@ final class AppSettings {
 enum InstallerFileName {
     static let tokens = ["{name}", "{title}", "{version}", "{build}", "{id}"]
 
+    /// Le modèle donne-t-il le même nom à toutes les versions ?
+    static func needsVersionFolder(_ template: String) -> Bool {
+        !["{version}", "{build}", "{id}"].contains { template.contains($0) }
+    }
+
+    /// Sous-dossier d'une version : « macOS Tahoe 26.7.1 (25H123) ».
+    static func versionFolder(title: String?, version: String?, build: String?, id: String) -> String {
+        let name = (title ?? "macOS").replacingOccurrences(of: "Install ", with: "")
+        var parts = [name.trimmingCharacters(in: .whitespaces)]
+        if let version, !version.isEmpty { parts.append(version) }
+        if let build, !build.isEmpty { parts.append("(\(build))") } else { parts.append("[\(id)]") }
+        return parts.joined(separator: " ")
+            .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+    }
+
     /// Construit le nom final d'un InstallAssistant.pkg à partir d'un modèle.
     /// Les jetons sans valeur sont supprimés, ainsi que les séparateurs orphelins.
     static func make(template: String, title: String?, version: String?, build: String?, id: String) -> String {
@@ -503,8 +518,8 @@ struct SettingsView: View {
         } header: {
             Text(tr("Installers macOS (InstallAssistant.pkg)", "macOS installers (InstallAssistant.pkg)"))
         } footer: {
-            Text(tr("Les autres paquets du catalogue gardent leur nom d'origine.",
-                    "Other catalog packages keep their original name."))
+            Text(tr("Si le nom ne contient ni version ni build, chaque version va dans son propre sous-dossier. Les autres paquets du catalogue gardent leur nom d'origine.",
+                    "If the name has no version or build, each version goes in its own subfolder. Other catalog packages keep their original name."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -550,8 +565,11 @@ struct SettingsView: View {
     }
 
     private var preview: String {
-        InstallerFileName.make(template: settings.installerTemplate,
-                               title: "macOS Tahoe", version: "26.7.1", build: "25H123", id: "142-28081")
+        let name = InstallerFileName.make(template: settings.installerTemplate,
+                                          title: "macOS Tahoe", version: "26.7.1", build: "25H123", id: "142-28081")
+        guard InstallerFileName.needsVersionFolder(settings.installerTemplate) else { return name }
+        return InstallerFileName.versionFolder(title: "macOS Tahoe", version: "26.7.1", build: "25H123", id: "142-28081")
+            + "/" + name
     }
 
     private func abbreviated(_ url: URL) -> String {

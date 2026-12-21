@@ -71,9 +71,14 @@ struct DownloadItem: Identifiable, Equatable {
         }
         let algorithm: Algorithm
         let value: String
+
+        /// Les URL (chunklist) gardent leur casse ; les empreintes hexadécimales sont en minuscules.
+        var normalized: Checksum {
+            .init(algorithm: algorithm, value: algorithm == .chunklist ? value : value.lowercased())
+        }
     }
 
-    enum Verification: Equatable {
+    enum Verification: Equatable, Sendable {
         case running
         case ok
         case mismatch
@@ -105,6 +110,8 @@ final class DownloadManager {
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private var tasks: [URL: URLSessionDownloadTask] = [:]
     @ObservationIgnored private var resumeData: [URL: Data] = [:]
+    /// Progression au moment d'une coupure, pour reprendre l'affichage là où il en était.
+    @ObservationIgnored private var interrupted: [URL: TransferProgress] = [:]
 
     init() {
         if let path = UserDefaults.standard.string(forKey: Self.folderKey) {
@@ -182,7 +189,14 @@ final class DownloadManager {
     // MARK: Destinations & fichiers déjà présents
 
     func installerDestination(_ product: SUProduct) -> URL {
-        destinationFolder.appending(path: product.installAssistantFileName(template: AppSettings.shared.installerTemplate))
+        let template = AppSettings.shared.installerTemplate
+        let name = product.installAssistantFileName(template: template)
+        // Sans version, build ni ID dans le nom (« InstallAssistant.pkg »), tous les installers auraient
+        // le même chemin : un sous-dossier par version évite qu'ils se remplacent.
+        guard InstallerFileName.needsVersionFolder(template) else { return destinationFolder.appending(path: name) }
+        let folder = InstallerFileName.versionFolder(title: product.title, version: product.version,
+                                                     build: product.build, id: product.id)
+        return destinationFolder.appending(path: folder, directoryHint: .isDirectory).appending(path: name)
     }
 
     func packageDestination(_ pkg: SUPackage, of product: SUProduct) -> URL {
@@ -210,21 +224,27 @@ final class DownloadManager {
     }
 
     // Chemin attendu d'abord (immédiat), sinon recherche par taille + empreinte (fichier renommé).
+    // Un fichier dont le contrôle a échoué n'est jamais considéré comme présent.
+
+    private func usable(_ file: URL?) -> URL? {
+        guard let file, VerificationStore.shared.status(of: file) != .mismatch else { return nil }
+        return file
+    }
 
     func existingInstaller(_ product: SUProduct) -> URL? {
         guard let pkg = product.installAssistant else { return nil }
-        return Self.existingFile(at: installerDestination(product), expectedSize: pkg.size)
-            ?? LocalFiles.shared.match(size: pkg.size, xarTOC: pkg.tocDigest)
+        return usable(Self.existingFile(at: installerDestination(product), expectedSize: pkg.size))
+            ?? usable(LocalFiles.shared.match(size: pkg.size, xarTOC: pkg.tocDigest))
     }
 
     func existingPackage(_ pkg: SUPackage, of product: SUProduct) -> URL? {
-        Self.existingFile(at: packageDestination(pkg, of: product), expectedSize: pkg.size)
-            ?? LocalFiles.shared.match(size: pkg.size, xarTOC: pkg.tocDigest)
+        usable(Self.existingFile(at: packageDestination(pkg, of: product), expectedSize: pkg.size))
+            ?? usable(LocalFiles.shared.match(size: pkg.size, xarTOC: pkg.tocDigest))
     }
 
     func existingIPSW(_ firmware: IPSWFirmware, device: IPSWDevice) -> URL? {
-        Self.existingFile(at: ipswDestination(firmware, device: device), expectedSize: firmware.size)
-            ?? LocalFiles.shared.match(size: firmware.size, sha1: firmware.sha1, sha256: firmware.sha256)
+        usable(Self.existingFile(at: ipswDestination(firmware, device: device), expectedSize: firmware.size))
+            ?? usable(LocalFiles.shared.match(size: firmware.size, sha1: firmware.sha1, sha256: firmware.sha256))
     }
 
     func downloadAll(of product: SUProduct) {
@@ -263,7 +283,7 @@ final class DownloadManager {
         AutoSync.shared.downloadFailed(source: url)
         tasks[url]?.cancel()
         tasks[url] = nil
-        resumeData[url] = nil
+        forgetPartial(url)
         items.removeAll { $0.source == url }
         pump()
     }
@@ -281,8 +301,18 @@ final class DownloadManager {
     }
 
     func remove(_ url: URL) {
-        guard state(of: url)?.isDone == true else { return }
+        guard let state = state(of: url), state.isDone else { return }
+        if case .failed = state {
+            AutoSync.shared.downloadFailed(source: url)
+            forgetPartial(url)
+        }
         items.removeAll { $0.source == url }
+    }
+
+    /// Oublie le début d'un téléchargement interrompu (la prochaine fois repartira de zéro).
+    private func forgetPartial(_ url: URL) {
+        resumeData[url] = nil
+        interrupted[url] = nil
     }
 
     func pauseAll() {
@@ -291,7 +321,7 @@ final class DownloadManager {
     }
     func resumeAll() { for i in items where i.state.isPaused { resume(i.source) } }
     func cancelAll() { for i in items where !i.state.isDone { cancel(i.source) } }
-    func clearFinished() { items.removeAll { $0.state.isDone } }
+    func clearFinished() { for i in items where i.state.isDone { remove(i.source) } }
 
     // MARK: Interne
 
@@ -309,11 +339,9 @@ final class DownloadManager {
         items.append(DownloadItem(
             source: pkg.url, destination: destination, title: title,
             expectedSize: pkg.size, createdAt: .now,
-            state: .queued(nil),
-            checksum: checksum.map { c in
-                // Les URL (chunklist) gardent leur casse ; les empreintes hexadécimales sont normalisées.
-                .init(algorithm: c.algorithm, value: c.algorithm == .chunklist ? c.value : c.value.lowercased())
-            }
+            // Après une coupure : reprend où le téléchargement s'était arrêté.
+            state: .queued(resumeData[pkg.url] == nil ? nil : interrupted[pkg.url]),
+            checksum: checksum?.normalized
         ))
         pump()
     }
@@ -336,6 +364,7 @@ final class DownloadManager {
             task = session.downloadTask(with: item.source)
             p.received = 0
         }
+        interrupted[item.source] = nil
         p.startedAt = .now
         p.startedReceived = p.received
         bridge.register(task, source: item.source, destination: item.destination)
@@ -349,11 +378,42 @@ final class DownloadManager {
         items[i].verification = v
     }
 
-    /// Calcule le SHA-256 en flux (fichiers de 10 Go+) hors du thread principal.
+    /// Contrôle un fichier téléchargé, en flux (fichiers de 10 Go+), hors du thread principal.
     private func verify(_ source: URL, file: URL, expected: DownloadItem.Checksum) {
         setVerification(source, .running)
-        Task.detached(priority: .utility) {
-            let result: DownloadItem.Verification
+        // Tant que le contrôle n'est pas fini, le fichier n'est pas réputé bon (app quittée entre-temps…).
+        VerificationStore.shared.set(.pending, for: file, source: source)
+        Task {
+            let result = await Self.check(file: file, expected: expected)
+            record(result, file: file, source: source)
+            setVerification(source, result)
+            AutoSync.shared.downloadFinished(source: source, file: file, ok: result == .ok)
+        }
+    }
+
+    private func record(_ result: DownloadItem.Verification, file: URL, source: URL) {
+        switch result {
+        case .ok: VerificationStore.shared.set(.verified, for: file, source: source)
+        case .mismatch: VerificationStore.shared.set(.mismatch, for: file, source: source)
+        case .running, .error: VerificationStore.shared.set(.pending, for: file, source: source)
+        }
+    }
+
+    /// Contrôle un fichier déjà présent, une seule fois : le résultat est mémorisé.
+    func ensureVerified(_ file: URL, source: URL, checksum: DownloadItem.Checksum?) async -> DownloadItem.Verification {
+        switch VerificationStore.shared.status(of: file) {
+        case .verified?: return .ok
+        case .mismatch?: return .mismatch
+        case .pending?, nil: break
+        }
+        guard let checksum, !checksum.value.isEmpty else { return .ok }   // rien à comparer
+        let result = await Self.check(file: file, expected: checksum.normalized)
+        record(result, file: file, source: source)
+        return result
+    }
+
+    nonisolated private static func check(file: URL, expected: DownloadItem.Checksum) async -> DownloadItem.Verification {
+        await Task.detached(priority: .utility) { () async -> DownloadItem.Verification in
             do {
                 switch expected.algorithm {
                 case .chunklist:
@@ -363,20 +423,18 @@ final class DownloadManager {
                           let chunks = PackageIntegrity.parseChunklist(data) else {
                         throw URLError(.cannotParseResponse)
                     }
-                    result = try PackageIntegrity.verify(file: file, against: chunks) ? .ok : .mismatch
+                    return try PackageIntegrity.verify(file: file, against: chunks) ? .ok : .mismatch
                 case .xarTOC:
-                    result = PackageIntegrity.xarTOCDigest(of: file) == expected.value ? .ok : .mismatch
+                    // Pas une archive xar (vieux paquets) : rien à comparer, ce n'est pas une corruption.
+                    guard let digest = PackageIntegrity.xarTOCDigest(of: file) else { throw URLError(.cannotParseResponse) }
+                    return digest == expected.value ? .ok : .mismatch
                 case .sha256, .sha1:
-                    result = try Self.fullDigest(of: file, algorithm: expected.algorithm) == expected.value ? .ok : .mismatch
+                    return try Self.fullDigest(of: file, algorithm: expected.algorithm) == expected.value ? .ok : .mismatch
                 }
             } catch {
-                result = .error(error.localizedDescription)
+                return .error(error.localizedDescription)
             }
-            await MainActor.run {
-                DownloadManager.shared.setVerification(source, result)
-                AutoSync.shared.downloadFinished(source: source, file: file, ok: result == .ok)
-            }
-        }
+        }.value
     }
 
     /// Re-vérifie un téléchargement terminé (ex. après une vérification erronée).
@@ -427,10 +485,15 @@ final class DownloadManager {
         case .failure(let error):
             if (error as? URLError)?.code == .cancelled {
                 items.removeAll { $0.source == source }
+                AutoSync.shared.downloadFailed(source: source)
             } else {
+                // Coupure réseau : on garde de quoi reprendre au lieu de repartir de zéro.
+                if let data = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
+                    resumeData[source] = data
+                    interrupted[source] = state(of: source)?.progress
+                }
                 set(source, .failed(error.localizedDescription))
             }
-            AutoSync.shared.downloadFailed(source: source)
         }
     }
 }
@@ -448,6 +511,18 @@ final class DownloadBridge: NSObject, URLSessionDownloadDelegate, @unchecked Sen
 
     private let lock = NSLock()
     private var jobs: [Int: Job] = [:]
+
+    /// « Nom 2.pkg », « Nom 3.pkg »… : premier nom libre.
+    private static func freeName(for url: URL) -> URL {
+        let folder = url.deletingLastPathComponent(), ext = url.pathExtension
+        let base = url.deletingPathExtension().lastPathComponent
+        var n = 2
+        while true {
+            let candidate = folder.appending(path: "\(base) \(n)" + (ext.isEmpty ? "" : ".\(ext)"))
+            if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+            n += 1
+        }
+    }
 
     func register(_ task: URLSessionTask, source: URL, destination: URL) {
         lock.withLock { jobs[task.taskIdentifier] = Job(source: source, destination: destination) }
@@ -495,11 +570,15 @@ final class DownloadBridge: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         do {
             try fm.createDirectory(at: job.destination.deletingLastPathComponent(),
                                    withIntermediateDirectories: true)
-            if fm.fileExists(atPath: job.destination.path) {
-                try fm.removeItem(at: job.destination)
+            // Un fichier déjà là va à la Corbeille, jamais supprimé ; s'il n'y a pas de Corbeille
+            // (certains volumes réseau), le nouveau fichier prend un autre nom.
+            var destination = job.destination
+            if fm.fileExists(atPath: destination.path) {
+                do { try fm.trashItem(at: destination, resultingItemURL: nil) }
+                catch { destination = Self.freeName(for: destination) }
             }
-            try fm.moveItem(at: location, to: job.destination)
-            onFinish?(job.source, id, .success(job.destination))
+            try fm.moveItem(at: location, to: destination)
+            onFinish?(job.source, id, .success(destination))
         } catch {
             onFinish?(job.source, id, .failure(error))
         }

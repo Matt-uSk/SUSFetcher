@@ -95,13 +95,25 @@ final class DFUTool {
         let user = NSUserName()
         let dest = Self.installedHelper.path
         let rule = "\(dest) dfu, \(dest) reboot"
+        guard let helperData = FileManager.default.contents(atPath: bundled.path) else {
+            installing = false
+            installError = tr("Outil DFU illisible.", "Could not read the DFU tool.")
+            return
+        }
+        // Root recontrôle l'outil sur sa propre copie avant de l'installer.
+        let sha = SHA256.hash(data: helperData).hexString
         let script = """
         set -e
         mkdir -p /Library/PrivilegedHelperTools
-        cp '\(bundled.path.replacingOccurrences(of: "'", with: "'\\''"))' '\(dest)'
-        chown root:wheel '\(dest)'
-        chmod 755 '\(dest)'
-        TMP=$(mktemp)
+        STAGE=$(mktemp -d /private/var/tmp/susfetcher.XXXXXX)
+        trap 'rm -rf "$STAGE"' EXIT
+        cp \(Self.shellQuote(bundled.path)) "$STAGE/helper"
+        if [ "$(shasum -a 256 "$STAGE/helper" | cut -d " " -f 1)" != "\(sha)" ]; then
+          echo "SHA-256 mismatch" >&2
+          exit 1
+        fi
+        install -m 755 -o root -g wheel "$STAGE/helper" '\(dest)'
+        TMP="$STAGE/rules"
         cat > "$TMP" <<'RULES'
         # SUS Fetcher — DFU sans mot de passe (uniquement ces deux commandes de l'outil macvdmtool)
         %admin ALL=(root) NOPASSWD: \(rule)
@@ -109,7 +121,6 @@ final class DFUTool {
         RULES
         /usr/sbin/visudo -cf "$TMP"
         install -m 440 -o root -g wheel "$TMP" '\(Self.sudoersFile)'
-        rm -f "$TMP"
         """
         Task {
             let result = await Task.detached(priority: .userInitiated) { Self.runAdminScript(script) }.value
@@ -259,19 +270,20 @@ final class DFUTool {
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
-    /// Script shell exécuté en root (demande d'autorisation macOS).
+    nonisolated private static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Script shell exécuté en root (demande d'autorisation macOS). Passé directement, sans fichier
+    /// temporaire qu'un autre programme pourrait modifier avant son exécution.
     nonisolated private static func runAdminScript(_ script: String) -> (success: Bool, output: String, cancelled: Bool) {
-        let file = FileManager.default.temporaryDirectory.appending(path: "susfetcher-\(UUID().uuidString).sh")
-        do { try script.write(to: file, atomically: true, encoding: .utf8) } catch { return (false, error.localizedDescription, false) }
-        defer { try? FileManager.default.removeItem(at: file) }
-        return runAsAdmin("/bin/sh '\(file.path)' 2>&1")
+        runAsAdmin("/bin/sh -c " + shellQuote(script) + " 2>&1")
     }
 
     /// Lance l'outil en root via la demande d'autorisation standard de macOS.
     nonisolated private static func runPrivileged(_ helper: URL, _ argument: String)
         -> (success: Bool, output: String, cancelled: Bool) {
-        func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        return runAsAdmin(shellQuote(helper.path) + " " + argument + " 2>&1")
+        runAsAdmin(shellQuote(helper.path) + " " + argument + " 2>&1")
     }
 
     nonisolated private static func runAsAdmin(_ command: String) -> (success: Bool, output: String, cancelled: Bool) {

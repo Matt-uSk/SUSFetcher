@@ -2,6 +2,21 @@
 
 All notable changes to SUS Fetcher. Format based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [2.2.2-beta.1] - 2026-12-21
+
+Pre-release for testing — published on the beta channel only.
+
+### Fixed
+- **Installers replacing each other** with the *Original Apple name* format (or any template without version, build or ID): they were all saved as `InstallAssistant.pkg` in the same folder, and each download permanently deleted the previous one. Each version now goes in its own subfolder, e.g. `macOS Tahoe 26.7.1 (25H123)/InstallAssistant.pkg`.
+- A download never deletes an existing file any more: the file it replaces goes to the **Trash** (or, on volumes without a Trash, the new file gets another name).
+- **Corrupted files** are remembered: a file that failed verification no longer counts as already present, and auto-sync only relies on a fully verified file before trashing old versions. After 3 failed verifications in a row, auto-sync stops downloading that file again.
+- **Auto-sync offline** no longer says “Everything is up to date”: it reports that the servers are unreachable and retries 15 minutes later.
+- **Interrupted downloads resume** where they stopped (*Retry* after a network failure) instead of restarting from zero.
+- **Latest IPSW** in collections is chosen by version number, not release date, so an update to an older iOS released later is not mistaken for the latest version.
+
+### Security
+- Updates and the DFU tool installed with an administrator password: root now runs the script directly and re-checks the SHA-256 on its own private copy, so nothing can be swapped in between. After such an update, the app no longer belongs to the standard account.
+
 ## [2.2.1] - 2026-11-19
 
 ### Added

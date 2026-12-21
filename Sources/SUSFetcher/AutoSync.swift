@@ -65,6 +65,9 @@ final class AutoSync {
     /// Téléchargements lancés par la synchro : URL source → clés d'éléments (« collection|élément »).
     @ObservationIgnored private var pending: [URL: [String]] = [:]
     @ObservationIgnored private var manifest = Manifest.load()
+    /// Collections dont les sources étaient injoignables → prochain essai.
+    @ObservationIgnored private var retryAfter: [UUID: Date] = [:]
+    private static let retryDelay: TimeInterval = 15 * 60
 
     var hasSyncedCollections: Bool { CollectionsStore.shared.collections.contains(where: \.autoSync) }
 
@@ -109,7 +112,9 @@ final class AutoSync {
     /// Synchronise les collections dont la fréquence est échue.
     func tick() {
         guard !isSyncing else { return }
-        let due = CollectionsStore.shared.collections.filter { $0.autoSync && nextSync(of: $0) <= .now }
+        let due = CollectionsStore.shared.collections.filter {
+            $0.autoSync && nextSync(of: $0) <= .now && (retryAfter[$0.id] ?? .distantPast) <= .now
+        }
         guard !due.isEmpty else { return }
         Task { await sync(collections: Set(due.map(\.id))) }
     }
@@ -131,26 +136,66 @@ final class AutoSync {
         isSyncing = true
         defer { isSyncing = false }
 
-        await CatalogModel.shared.refresh()
+        let catalogOK = await CatalogModel.shared.refresh()
         LocalFiles.shared.rescan()
 
-        var lines: [String] = []
+        var lines: [String] = []        // nouvelles versions (notification)
+        var problems: [String] = []     // affichés dans les réglages
         var started = 0
+        var synced = 0
         for collection in targets {
+            var needsCatalog = false, deviceCount = 0, devicesOK = 0
             for item in collection.items {
-                if case .device(let identifier, _) = item {
-                    await IPSWModel.shared.refreshFirmwares(identifier)
+                switch item {
+                case .device(let identifier, _):
+                    deviceCount += 1
+                    if await IPSWModel.shared.refreshFirmwares(identifier) { devicesOK += 1 }
+                case .catalog:
+                    needsCatalog = true
                 }
             }
+            // Hors ligne : ne rien conclure (« à jour ») et réessayer bientôt, sans attendre un cycle entier.
+            if (needsCatalog && !catalogOK) || (deviceCount > 0 && devicesOK == 0) {
+                retryAfter[collection.id] = Date().addingTimeInterval(Self.retryDelay)
+                problems.append(tr("\(collection.name) : serveurs injoignables, nouvel essai dans 15 min.",
+                                   "\(collection.name): servers unreachable, retrying in 15 min."))
+                continue
+            }
+            retryAfter[collection.id] = nil
+            synced += 1
+
             let plan = BulkPlan(collectionName: collection.name)
             await plan.build(from: collection)
 
+            // Un fichier déjà présent doit avoir passé le contrôle complet (fait une seule fois) avant de
+            // servir de référence : les anciennes versions sont mises à la Corbeille sur cette base.
+            var trusted: Set<String> = []
+            var foundCorrupted = false
+            for entry in plan.entries {
+                guard let existing = entry.existing, let url = entry.url else { continue }
+                switch await DownloadManager.shared.ensureVerified(existing, source: url, checksum: entry.checksum) {
+                case .ok: trusted.insert(existing.path)
+                case .mismatch: foundCorrupted = true
+                case .running, .error: break      // contrôle impossible pour l'instant : à refaire
+                }
+            }
+            if foundCorrupted { await plan.build(from: collection) }   // les fichiers corrompus sont à reprendre
+
+            for entry in plan.entries {
+                guard entry.existing == nil, let url = entry.url,
+                      VerificationStore.shared.hasFailedTooOften(url) else { continue }
+                plan.blocked.insert(url)
+                problems.append(tr("\(entry.label) \(entry.version) : contrôle raté plusieurs fois, téléchargement automatique suspendu.",
+                                   "\(entry.label) \(entry.version): failed verification several times, automatic download suspended."))
+            }
+
             for entry in plan.entries where entry.kind != nil {
                 let keys = entry.itemIDs.map { Self.key(collection.id, $0) }
-                if let existing = entry.existing, !plan.toDownload.contains(where: { $0.id == entry.id }) {
-                    // Dernière version déjà présente : elle devient la version de référence.
+                if let existing = entry.existing {
+                    // Dernière version déjà présente et contrôlée : elle devient la version de référence.
+                    guard trusted.contains(existing.path) else { continue }
                     for k in keys { manifest.latestPath[k] = existing.path }
-                } else if let url = entry.url {
+                } else if let url = entry.url, !plan.blocked.contains(url) {
                     pending[url, default: []].append(contentsOf: keys)
                 }
             }
@@ -165,12 +210,14 @@ final class AutoSync {
         }
         manifest.save()
 
-        lastSync = .now
-        UserDefaults.standard.set(lastSync, forKey: Key.lastSync)
-        UserDefaults.standard.set(lastSyncByCollection, forKey: Key.lastByCollection)
-        lastSummary = started == 0
-            ? tr("Tout est à jour.", "Everything is up to date.")
-            : lines.joined(separator: "\n")
+        if synced > 0 {
+            lastSync = .now
+            UserDefaults.standard.set(lastSync, forKey: Key.lastSync)
+            UserDefaults.standard.set(lastSyncByCollection, forKey: Key.lastByCollection)
+        }
+        let report = lines + problems
+        lastSummary = report.isEmpty ? tr("Tout est à jour.", "Everything is up to date.")
+                                     : report.joined(separator: "\n")
         if started > 0 {
             notify(title: tr("Synchronisation SUS Fetcher", "SUS Fetcher sync"), body: lines.joined(separator: "\n"))
         }
@@ -182,13 +229,14 @@ final class AutoSync {
     /// `ok` : téléchargement terminé et empreinte vérifiée (ou pas d'empreinte à vérifier).
     func downloadFinished(source: URL, file: URL, ok: Bool) {
         guard let keys = pending.removeValue(forKey: source) else { return }
-        guard ok else { return }   // fichier corrompu : on ne touche pas aux anciennes versions
         for k in keys {
             manifest.records[k, default: []].removeAll { $0 == file.path }
             manifest.records[k, default: []].append(file.path)
-            manifest.latestPath[k] = file.path
+            // Corrompu ou pas encore contrôlé : pas une référence, on ne touche pas aux anciennes versions.
+            if ok { manifest.latestPath[k] = file.path }
         }
         manifest.save()
+        guard ok else { return }
         for key in keys { prune(key) }
     }
 
@@ -213,6 +261,11 @@ final class AutoSync {
               let latest = manifest.latestPath[key],
               FileManager.default.fileExists(atPath: latest),
               let records = manifest.records[key] else { return }
+        // La version de référence doit être saine : ni corrompue, ni en attente de contrôle.
+        switch VerificationStore.shared.status(of: URL(fileURLWithPath: latest)) {
+        case .mismatch?, .pending?: return
+        case .verified?, nil: break
+        }
 
         // Fichiers qui sont la version actuelle d'un élément synchronisé : intouchables.
         let protected = Set(manifest.latestPath.values)
@@ -223,8 +276,10 @@ final class AutoSync {
                 if FileManager.default.fileExists(atPath: path) { kept.append(path) }
                 continue
             }
-            if (try? FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)) != nil {
+            let url = URL(fileURLWithPath: path)
+            if (try? FileManager.default.trashItem(at: url, resultingItemURL: nil)) != nil {
                 trashed += 1
+                Self.removeFolderIfEmpty(url.deletingLastPathComponent())
             } else {
                 kept.append(path)
             }
@@ -232,6 +287,14 @@ final class AutoSync {
         manifest.records[key] = kept
         manifest.save()
         if trashed > 0 { LocalFiles.shared.rescan() }
+    }
+
+    /// Sous-dossier de version laissé vide par la Corbeille (rmdir échoue s'il reste quoi que ce soit).
+    private static func removeFolderIfEmpty(_ folder: URL) {
+        let root = DownloadManager.shared.destinationFolder.standardizedFileURL.path
+        let path = folder.standardizedFileURL.path
+        guard path.hasPrefix(root + "/"), folder.lastPathComponent != "IPSW" else { return }
+        _ = rmdir(path)
     }
 
     private static func key(_ collection: UUID, _ item: String) -> String { "\(collection.uuidString)|\(item)" }

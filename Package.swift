@@ -12,6 +12,7 @@ let package = Package(
             path: "Sources/macvdmtool",
             linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]
         ),
+        .testTarget(name: "SUSFetcherTests", dependencies: ["SUSFetcher"], path: "Tests/SUSFetcherTests"),
     ],
     cxxLanguageStandard: .cxx14
 )
